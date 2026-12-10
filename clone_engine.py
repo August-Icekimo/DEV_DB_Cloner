@@ -667,7 +667,7 @@ def check_collations(src_engine, tgt_engine) -> List[str]:
     """
     比對 source／target 的資料庫預設 collation，回傳「必須中止」的問題清單。
 
-    本工具不建 target 資料庫，target 是使用者事先建好的。逐欄 COLLATE 只能保住資料表欄位；
+    target 資料庫若由本工具建立（ensure_target_database）會沿用 source collation；事先建好的則不一定。逐欄 COLLATE 只能保住資料表欄位；
     資料庫預設 collation 還決定 SP／View 裡沒加 N 前綴的中文常值怎麼解讀，不一致就會變 ???，
     所以列為中止條件。target 伺服器預設 collation（= tempdb，#temp 表的 varchar 用它）
     跟 source 伺服器不一致只記警告：要換得重建容器（MSSQL_COLLATION），不是這裡修得了的。
@@ -988,6 +988,140 @@ def write_retry_script(retry_items: list, src_db: str, tgt_db: str) -> None:
 # DB connection
 # ---------------------------------------------------------------------------
 
+def quote_ident(name: str) -> str:
+    """T-SQL 的 QUOTENAME：以 [] 包住，內含的 ] 重複一次。"""
+    return "[" + name.replace("]", "]]") + "]"
+
+
+def build_create_database_sql(db_name: str, collation: str) -> str:
+    if not _COLLATION_NAME.match(collation or ""):
+        raise ValueError(f"不合法的 collation 名稱：{collation!r}")
+    return f"CREATE DATABASE {quote_ident(db_name)} COLLATE {collation}"
+
+
+def build_dba_instructions(db_name: str, collation: str, uid: str) -> List[str]:
+    """權限不足時給 DBA 的處理方式：代為建庫並授權，或授予建庫權限。"""
+    db, login = quote_ident(db_name), quote_ident(uid)
+    return [
+        "   請 DBA 擇一處理：",
+        "   (1) 代為建立資料庫並授權給此帳號：",
+        f"       {build_create_database_sql(db_name, collation)};",
+        f"       USE {db}; CREATE USER {login} FOR LOGIN {login}; ALTER ROLE db_owner ADD MEMBER {login};",
+        "   (2) 授予此帳號建立資料庫的權限，再重新執行本工具：",
+        f"       ALTER SERVER ROLE dbcreator ADD MEMBER {login};",
+    ]
+
+
+def _sql_error_number(exc) -> Optional[int]:
+    """取出 SQL Server 錯誤號碼；SQLAlchemy 包過的例外看 .orig（pymssql 的 args[0]）。"""
+    orig = getattr(exc, "orig", exc)
+    args = getattr(orig, "args", ())
+    if args and isinstance(args[0], int):
+        return args[0]
+    return None
+
+
+def is_permission_error(exc) -> bool:
+    """262 = CREATE DATABASE permission denied in database 'master'。"""
+    return _sql_error_number(exc) == 262 or "permission denied" in str(exc).lower()
+
+
+def probe_database_access(cfg: dict, build_conn_str) -> Optional[tuple]:
+    """
+    用同一組帳密連 master，回傳 (資料庫是否存在, 此 login 能否進入)；連 master 也失敗時回 None。
+
+    資料庫存在但 login 沒有使用者對應時，SQL Server 回給 pymssql 的是 18456 Login failed，
+    跟密碼打錯同一個號碼，只能這樣另外問 master 才分得出來。
+    """
+    eng = create_engine(build_conn_str(dict(cfg, database='master')))
+    try:
+        with eng.connect() as conn:
+            db_id, access = conn.exec_driver_sql(
+                "SELECT DB_ID(%(db)s), HAS_DBACCESS(%(db)s)", {"db": cfg['database']}
+            ).fetchone()
+        return db_id is not None, bool(access)
+    except Exception:
+        return None
+    finally:
+        eng.dispose()
+
+
+def _default_confirm(prompt: str) -> bool:
+    import sys
+    if not sys.stdin or not sys.stdin.isatty():
+        logger.error("   目前不是互動式終端機，無法詢問。要自動建立請加 --create-target-db。")
+        return False
+    return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def ensure_target_database(src_engine, tgt_config: dict, build_conn_str,
+                           auto_create: bool = False, confirm=_default_confirm) -> bool:
+    """
+    確認 target 資料庫存在；不存在就詢問是否以 source 的資料庫 collation 建立。
+
+    回傳 True：資料庫已存在或已建立，可以接著連線。
+    回傳 False：使用者拒絕、帳號沒有建庫權限，或建立失敗——呼叫端應中止。
+
+    先連 target 伺服器的 master 查 DB_ID，而不是等連線失敗再解析錯誤：連不進去的錯誤
+    （18456）分不出「資料庫不存在」和「存在但這個 login 在裡面沒有使用者」，兩者處理方式不同。
+    """
+    db_name, uid = tgt_config['database'], tgt_config['uid']
+    if not db_name or db_name.lower() == 'master':
+        return True
+
+    master = create_engine(build_conn_str(dict(tgt_config, database='master')),
+                           isolation_level="AUTOCOMMIT")
+    try:
+        try:
+            with master.connect() as conn:
+                db_id, can_create = conn.exec_driver_sql(
+                    "SELECT DB_ID(%(db)s), HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE')",
+                    {"db": db_name},
+                ).fetchone()
+        except Exception as e:
+            # 連 master 都失敗（帳密錯、伺服器不通）：交給後面的正式連線回報實際錯誤
+            logger.debug(f"無法連線 target master 檢查資料庫是否存在：{e}")
+            return True
+
+        if db_id is not None:
+            return True
+
+        src_collation, _ = fetch_collations(src_engine)
+        if not src_collation:
+            logger.error(f"❌ 目標資料庫 {db_name} 不存在，且讀不到來源資料庫的 collation，無法代為建立。")
+            return False
+        sql = build_create_database_sql(db_name, src_collation)
+
+        logger.warning(f"⚠️ 目標資料庫 {db_name} 不存在（{tgt_config['server']}）。")
+        if not can_create:
+            logger.error(f"❌ 帳號 {uid} 沒有建立資料庫的權限（CREATE ANY DATABASE）。")
+            for line in build_dba_instructions(db_name, src_collation, uid):
+                logger.error(line)
+            return False
+
+        logger.info(f"   將執行：{sql}")
+        if not (auto_create or confirm(f"目標資料庫 {db_name} 不存在：確認執行?\n  {sql}\n")):
+            logger.info("   已取消，未建立資料庫。")
+            return False
+
+        try:
+            with master.connect() as conn:
+                conn.exec_driver_sql(sql)
+        except Exception as e:
+            if is_permission_error(e):
+                logger.error(f"❌ 建立資料庫被拒（權限不足）：{e}")
+                for line in build_dba_instructions(db_name, src_collation, uid):
+                    logger.error(line)
+            else:
+                logger.error(f"❌ 建立資料庫失敗：{e}")
+            return False
+
+        logger.info(f"✅ 已建立目標資料庫 {db_name}（COLLATE {src_collation}）")
+        return True
+    finally:
+        master.dispose()
+
+
 def get_db_connection(args=None, project=None):
     """
     Setup source and target database connections.
@@ -1037,13 +1171,26 @@ def get_db_connection(args=None, project=None):
         src_engine = create_engine(build_conn_str(src_config))
         with src_engine.connect() as conn:
             logger.info("✅ 來源資料庫連線成功！")
+    except Exception as e:
+        logger.error(f"❌ 來源資料庫連線失敗: {e}")
+        return None, None, "", ""
 
+    auto_create = bool(args and getattr(args, 'create_target_db', False))
+    if not ensure_target_database(src_engine, tgt_config, build_conn_str, auto_create=auto_create):
+        return None, None, "", ""
+
+    try:
         tgt_engine = create_engine(build_conn_str(tgt_config))
         with tgt_engine.connect() as conn:
             logger.info("✅ 目標資料庫連線成功！")
-
-        return src_engine, tgt_engine, src_config['database'], tgt_config['database']
-
     except Exception as e:
-        logger.error(f"❌ 資料庫連線失敗: {e}")
+        logger.error(f"❌ 目標資料庫連線失敗: {e}")
+        if probe_database_access(tgt_config, build_conn_str) == (True, False):
+            # 帳密正確、資料庫存在，但這個 login 在庫裡沒有使用者
+            login = quote_ident(tgt_config['uid'])
+            logger.error(f"   帳號 {tgt_config['uid']} 在 {tgt_config['database']} 裡沒有使用者對應，請 DBA 執行：")
+            logger.error(f"       USE {quote_ident(tgt_config['database'])}; "
+                         f"CREATE USER {login} FOR LOGIN {login}; ALTER ROLE db_owner ADD MEMBER {login};")
         return None, None, "", ""
+
+    return src_engine, tgt_engine, src_config['database'], tgt_config['database']
