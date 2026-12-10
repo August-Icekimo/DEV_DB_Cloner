@@ -32,12 +32,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
     
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.9'
+        python-version: '3.12'
         
     - name: Install Dependencies
       # Install system-level dependencies for Linux if needed (e.g. odbc headers)
@@ -50,7 +50,7 @@ jobs:
         pyinstaller --onefile --name ${{ matrix.asset_name }} --clean db_replicator.py
         
     - name: Upload Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.artifact_name }}
         path: dist/${{ matrix.asset_name }}*
