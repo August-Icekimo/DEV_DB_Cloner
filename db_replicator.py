@@ -92,6 +92,8 @@ from clone_engine import (
     fetch_column_defs,
     build_select_list,
     identity_insert,
+    create_target_indexes,
+    create_target_checks,
     clone_views,
     clone_sps_and_functions,
     clone_triggers,
@@ -274,6 +276,9 @@ def _execute_replication(payload, source_engine, target_engine, src_db, tgt_db,
                 return
 
     schema_mismatches: list = []
+    constraint_failures: list = []
+    rebuilt_tables: set = set()
+    loaded_tables: list = []
 
     # Phase 1: Tables
     for table in selected_tables:
@@ -292,7 +297,8 @@ def _execute_replication(payload, source_engine, target_engine, src_db, tgt_db,
         try:
             if source_engine and target_engine:
                 schema_ok = create_target_table_from_source(source_engine, target_engine, table,
-                                                           mismatches=schema_mismatches)
+                                                           mismatches=schema_mismatches,
+                                                           rebuilt=rebuilt_tables)
                 if not schema_ok:
                     logger.warning(
                         f"  🚨 [{table}] DROP 與 TRUNCATE 均失敗 — 將直接 APPEND 至現有資料表！"
@@ -319,6 +325,13 @@ def _execute_replication(payload, source_engine, target_engine, src_db, tgt_db,
                         chunk.to_sql(table, tgt_conn, if_exists='append', index=False, dtype=dtype_map)
                         tgt_conn.commit()
                         pbar.update(len(chunk))
+
+                # 資料搬完才建 PK／索引：先建的話每筆 INSERT 都要維護索引，慢很多。
+                # 只處理本次依 source 重建的表；沿用舊表的缺漏已在 TRUNCATE 時寫進結構不符彙總。
+                if table in rebuilt_tables:
+                    create_target_indexes(source_engine, target_engine, table,
+                                          failures=constraint_failures)
+                    loaded_tables.append(table)
             else:
                 total_rows = 15000
                 chunk_size = 5000
@@ -347,13 +360,20 @@ def _execute_replication(payload, source_engine, target_engine, src_db, tgt_db,
             clone_triggers(selected_triggers, source_engine, target_engine, src_db, tgt_db,
                            retry_items=retry_items)
 
+        # CHECK 放在 Function 之後：定義裡可能呼叫 UDF
+        if loaded_tables:
+            logger.info("\n建立 CHECK 約束...")
+            for table in loaded_tables:
+                create_target_checks(source_engine, target_engine, table,
+                                     failures=constraint_failures)
+
         write_retry_script(retry_items, src_db, tgt_db)
     else:
         logger.info("Demo 模式：略過 View / SP / Function / Trigger 的實際複製")
 
     if schema_mismatches:
         logger.error(
-            "\n🚨 以下資料表沿用了 target 既有結構，資料已寫入但欄位型別、DEFAULT、COLLATE 或 IDENTITY 與 source 不符："
+            "\n🚨 以下資料表沿用了 target 既有結構，資料已寫入但欄位型別、DEFAULT、COLLATE、IDENTITY 或 PK／索引／CHECK 與 source 不符："
         )
         for item in schema_mismatches:
             logger.error(f"   - {item}")
@@ -361,9 +381,18 @@ def _execute_replication(payload, source_engine, target_engine, src_db, tgt_db,
             "   （v1.3.0 之前的版本由 pandas 推導建表，decimal 會變成 FLOAT；2026-09-23 之前建的表\n"
             "    沒有 DEFAULT 約束，2026-10-20 之前建的表字串欄位沒帶來源 COLLATE，\n"
             "    2026-10-21 之前建的表沒有 IDENTITY——都是 TRUNCATE 洗不掉的；缺 IDENTITY 可先用\n"
-            "    gen_identity_sequences.sql 以 SEQUENCE + DEFAULT 補上自動編號）\n"
+            "    gen_identity_sequences.sql 以 SEQUENCE + DEFAULT 補上自動編號；\n"
+            "    2026-12 之前建的表沒有 PK／UNIQUE／索引／CHECK，可用 gen_indexes.sql 補上）\n"
             "   請先排除 DROP 失敗的原因（多半是 FK 或 schema binding），"
             "手動 DROP 這些 target 資料表後重跑。\n"
+        )
+
+    if constraint_failures:
+        logger.error("\n🚨 以下 PK／UNIQUE／索引／CHECK 沒有建起來（資料已複製，clone 繼續完成）：")
+        for item in constraint_failures:
+            logger.error(f"   - {item}")
+        logger.error(
+            "   常見原因：去敏化後 UNIQUE 欄位撞值、篩選後的資料不符 CHECK、CHECK 呼叫的 Function 沒有一起複製。\n"
         )
 
     logger.info("\n所有作業完成！")

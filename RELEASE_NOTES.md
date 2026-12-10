@@ -1,3 +1,40 @@
+# 修正：clone 出來的資料表沒有 PK、UNIQUE、索引與 CHECK — 2026-12-10（未發佈）
+
+**fix: create PK, UNIQUE, indexes and CHECK constraints on cloned tables after the data load**
+
+> ⚠️ **在這個修正之前 clone 的資料庫幾乎沒有任何索引**（`hrm_1111`：218 張表有 214 張沒有索引）。要重新 clone，或在來源端執行 `gen_indexes.sql`，把產出的腳本套到 target。
+
+- **問題**：建表只帶欄位。造成兩個實際問題：
+  - 效能量不準。HRM 的 SRC0700 在 `hrm_1111` 跑 410 秒，其中 `sp_SRB0400_ADJ` 對 `LEAVE_DATA`／`LEAVE_SUM_DATA` 逐人整表掃描，每月 82 秒；補上 emp_no 開頭的索引後降到 8～9 秒。
+  - 驗證失真。沒有 PK／UNIQUE，重複寫入不會報錯；沒有 CHECK，不合法的值也寫得進去。2026-11-27 的 `USER_PROGRAM_ROLE_LOG` 就因此要另外寫 `FixClone_UserProgramRole.sql` 補救。
+- **建索引**：每張表搬完資料後，依來源 `sys.indexes`／`sys.index_columns` 建 PK、UNIQUE 約束與一般索引。保留鍵欄位順序、排序方向、INCLUDE、篩選條件、叢集與否、唯一性、`IGNORE_DUP_KEY`。先建叢集索引，再建非叢集。放在搬資料之後，比先建索引再逐筆寫入快。
+  - 不帶：停用或 hypothetical 的索引、統計資訊、FILLFACTOR 等儲存選項。
+  - XML、空間、columnstore 索引不支援，會列入彙總。
+- **建 CHECK**：依 `sys.check_constraints` 建立。放在 Function 複製之後，因為 CHECK 可能呼叫 UDF。一律 `WITH CHECK`，驗證現有資料；來源是 `WITH NOCHECK` 建的就照樣 NOCHECK。
+- **不中止 clone**：任何一項建不起來都記錄並繼續，結束時列出彙總。常見原因：
+  - 去敏化後 UNIQUE 欄位撞值
+  - 篩選後的資料不符 CHECK
+  - CHECK 呼叫的 Function 沒有一起複製
+
+  篩選只複製部分資料時，PK／UNIQUE 照樣成立。
+- **名稱**：PK／UNIQUE／CHECK 沿用來源名稱。約束名稱在 schema 內不可重複，被 target 其他物件占用時改由 SQL Server 自動命名。
+- **沿用既有表時會回報**：DROP 失敗改走 TRUNCATE 時不動舊表，缺少的 PK／UNIQUE／索引／CHECK 寫進 ERROR log 與結構不符彙總。比對以欄位判斷，不看名稱，所以 target 上手動建的等價索引不會被誤報。
+- **FK 仍不複製**：篩選只複製部分資料時，子表會參照到不存在的父資料，外鍵建不起來。
+- **既有測試庫的補救：`gen_indexes.sql`**：在來源執行（只讀），輸出套到 target。可重複執行：
+  - target 已有等價索引就略過。以欄位判斷：鍵欄位與方向相同、篩選相同、INCLUDE 已涵蓋。來源是 PK／唯一時，target 也得是 PK／唯一。
+  - 定義相同的 CHECK 不論名稱都略過。
+  - 約束名稱被占用就不命名；同表索引名稱被占用就改名為 `<原名>_SRC`。
+  - target 已有別的叢集索引時，來源的叢集索引改建為非叢集。
+  - 每句獨立 TRY/CATCH，最後印出 added／skipped／failed。
+  - sqlcmd 預設 `QUOTED_IDENTIFIER OFF`，篩選索引會建不起來，所以產出的腳本開頭會自己設好 SET 選項。
+  - `-h -1` 不能搭配 `-y 0`，單句上限 8000 字元。有任何一句超過時，產出的第一行就 THROW，整批不執行。
+- **實測（本機容器，假資料）**：
+  - **cloner**：涵蓋叢集／非叢集 PK、UNIQUE 約束、唯一索引、DESC + INCLUDE + 篩選索引、停用索引、呼叫 UDF 的 CHECK、名稱被占用的 CHECK，並套用篩選只複製部分資料。結果 target 與 source 的索引／CHECK 定義一致；停用索引沒帶；被占用的名稱改為自動命名。
+  - **TRUNCATE 路徑**（以 schemabound view 讓 DROP 失敗）：等價的手動索引沒有被誤報，缺少的三項列入彙總。
+  - **`gen_indexes.sql`**：套到模擬舊庫，第一次 added=8、skipped=1、failed=1。失敗的是資料違反的 CHECK，記錄後繼續。第二次 added=0。同名不同欄的索引改名為 `_SRC`；已有叢集索引時，PK 改建為非叢集。
+
+---
+
 # 修正：clone 出來的資料表沒有 IDENTITY — 2026-10-21（未發佈）
 
 **fix: keep IDENTITY(seed, increment) on cloned tables; copy source values with IDENTITY_INSERT**
@@ -10,7 +47,7 @@
 - **搬資料**：表上有 IDENTITY 時，`SET IDENTITY_INSERT [t] ON` 與 pandas `to_sql` 必須用**同一條連線**。這個設定是 session 層級的，把 engine 交給 pandas 會從 pool 另拿一條連線，INSERT 就會 Msg 544。設定不受 COMMIT 影響，所以照舊每個 chunk commit 一次，不會把整張表包成一個大交易。結束時（含失敗）一定會 `OFF`，成功後再 `DBCC CHECKIDENT (..., RESEED)`，讓之後的自動編號從已複製資料的最大值往後接。套用篩選條件只複製部分資料時，也是從複製進來的最大值往後接。
 - **沿用既有表時會回報**：DROP 失敗改走 TRUNCATE 時，是否開 IDENTITY_INSERT 依 **target 實際結構**判斷（舊表沒有 IDENTITY，硬開會失敗），資料照常寫入。結構比對會把「target 缺少 IDENTITY」、「seed／increment 不同」、「target 多出 IDENTITY」寫進 ERROR log 與結束時的彙總。
 - **既有測試庫的補救：`gen_identity_sequences.sql`**：既有欄位無法事後 ALTER 成 IDENTITY，所以改用 SEQUENCE + `DEFAULT (NEXT VALUE FOR ...)` 做到「省略欄位時自動編號」。HRM 程式沒有用 `SCOPE_IDENTITY`／`@@IDENTITY`／`IDENT_CURRENT`，這樣就夠了。用法、可重複執行的規則與 `gen_default_constraints.sql` 相同：在來源執行，輸出套到 target。每個來源 IDENTITY 欄位會建 `<schema>.SEQ_<table>`，START 在 target 執行當下以 `ISNULL(MAX(col), seed - increment) + increment` 計算（increment 為負時用 MIN），再加上 `DF_<table>_<col>`。target 該欄已有 DEFAULT 或已是 IDENTITY 就略過。
-- PK、索引、CHECK、FK 仍不複製。
+- PK、索引、CHECK、FK 仍不複製（2026-12-10 起 PK、UNIQUE、索引、CHECK 照帶）。
 
 ---
 

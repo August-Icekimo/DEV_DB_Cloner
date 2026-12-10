@@ -252,12 +252,16 @@ def diff_target_schema(src_engine, tgt_engine, table_name: str) -> List[str]:
 
 def _report_schema_diff(src_engine, tgt_engine, table_name: str,
                         mismatches: Optional[List[str]]) -> None:
-    """沿用 target 既有表時才呼叫——把型別／DEFAULT／COLLATE／IDENTITY 不符大聲寫進 log 並彙總給呼叫端。"""
-    try:
-        issues = diff_target_schema(src_engine, tgt_engine, table_name)
-    except Exception as e:
-        logger.warning(f"  ⚠️ 無法比對 [{table_name}] 的 target 結構：{e}")
-        return
+    """
+    沿用 target 既有表時才呼叫——把型別／DEFAULT／COLLATE／IDENTITY 不符，以及缺少的
+    PK／UNIQUE／索引／CHECK 大聲寫進 log 並彙總給呼叫端。
+    """
+    issues = []
+    for label, diff in (("結構", diff_target_schema), ("PK／索引／CHECK", diff_target_indexes)):
+        try:
+            issues += diff(src_engine, tgt_engine, table_name)
+        except Exception as e:
+            logger.warning(f"  ⚠️ 無法比對 [{table_name}] 的 target {label}：{e}")
     if not issues:
         return
     logger.error(f"  🚨 [{table_name}] target 結構與 source 不符，且本次不會被修正：")
@@ -283,7 +287,8 @@ def build_create_table_ddl(table_name: str, rows: List[tuple]) -> str:
 
 
 def create_target_table_from_source(src_engine, tgt_engine, table_name: str,
-                                    mismatches: Optional[List[str]] = None) -> bool:
+                                    mismatches: Optional[List[str]] = None,
+                                    rebuilt: Optional[set] = None) -> bool:
     """
     Query sys.columns on source and CREATE the table on target with correct types,
     column collations, IDENTITY(seed, increment) and DEFAULT constraints.
@@ -292,6 +297,9 @@ def create_target_table_from_source(src_engine, tgt_engine, table_name: str,
     退回 TRUNCATE 或 pandas 建表時，target 的結構是舊的——v1.3.0 之前的版本是交給
     pandas 依 DataFrame dtype 推導建表的，decimal 會被建成 FLOAT，TRUNCATE 也洗不掉。
     因此這兩條路徑都會比對並回報結構差異，不符項目 append 到 mismatches。
+
+    依 source 重建成功的表會加進 rebuilt（呼叫端據此在搬完資料後補建 PK／索引／CHECK；
+    沿用舊表的只回報缺少的項目，不動它）。
 
     Returns True on success, False on failure.
     """
@@ -312,6 +320,8 @@ def create_target_table_from_source(src_engine, tgt_engine, table_name: str,
                 conn.exec_driver_sql(drop_ddl)
                 conn.exec_driver_sql(create_ddl)
             logger.info(f"  ✅ 已依 source schema 建立 [{table_name}]（{len(rows)} 欄）")
+            if rebuilt is not None:
+                rebuilt.add(table_name)
             return True
         except Exception as drop_err:
             logger.warning(f"  ⚠️ 無法重建 {table_name}（{drop_err}），改用 TRUNCATE 保留現有 schema")
@@ -371,6 +381,273 @@ def identity_insert(engine, table_name: str):
             conn.exec_driver_sql(f"DBCC CHECKIDENT (N'{safe_lit}', RESEED) WITH NO_INFOMSGS")
             conn.commit()
             logger.info(f"  ✅ [{table_name}].[{tgt_ident}] IDENTITY 已 RESEED，之後的自動編號接續已複製的資料")
+
+
+# ---------------------------------------------------------------------------
+# PK / UNIQUE / 索引 / CHECK
+# ---------------------------------------------------------------------------
+# 2026-12 之前只建欄位，clone 出來的表幾乎沒有任何索引：效能量不準（逐人整表掃描），
+# 也沒有 PK／UNIQUE／CHECK 擋住重複或不合法的寫入。現在搬完資料後補建：
+#   - 只帶一般 rowstore 索引（叢集／非叢集）；停用、hypothetical 的不帶，統計資訊不帶
+#   - 篩選只複製部分資料時，子集合的 PK／UNIQUE 照樣成立
+#   - 外鍵（FK）不帶：篩選後子表會參照到不存在的父資料
+
+_INDEX_QUERY = """
+    SELECT i.index_id, i.name, i.type, i.type_desc, i.is_unique, i.is_primary_key,
+           i.is_unique_constraint, i.ignore_dup_key, i.filter_definition
+    FROM sys.indexes i
+    WHERE i.object_id = OBJECT_ID('{table}') AND i.type > 0
+      AND i.is_disabled = 0 AND i.is_hypothetical = 0
+    ORDER BY i.index_id
+"""
+
+_INDEX_COLUMN_QUERY = """
+    SELECT ic.index_id, c.name, ic.key_ordinal, ic.is_descending_key, ic.is_included_column
+    FROM sys.index_columns ic
+    JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+    WHERE ic.object_id = OBJECT_ID('{table}')
+    ORDER BY ic.index_id, ic.key_ordinal, ic.index_column_id
+"""
+
+_CHECK_QUERY = """
+    SELECT name, definition, is_not_trusted
+    FROM sys.check_constraints
+    WHERE parent_object_id = OBJECT_ID('{table}') AND is_disabled = 0
+    ORDER BY name
+"""
+
+# sys.indexes.type：1 = CLUSTERED、2 = NONCLUSTERED。XML／空間／columnstore 不支援，只記 log。
+_ROWSTORE_TYPES = (1, 2)
+
+
+def fetch_index_defs(engine, table_name: str) -> List[dict]:
+    """
+    回傳表上啟用中的索引（含 PK、UNIQUE 約束），每個是 dict：
+      name, type（1 叢集／2 非叢集／其他）, type_desc, is_unique, is_primary_key,
+      is_unique_constraint, ignore_dup_key, filter（filter_definition 或 None）,
+      keys [(欄名, is_desc), ...]（依 key_ordinal）, includes [欄名, ...]
+    叢集索引排最前面：先建叢集，非叢集才不用跟著重建。
+    """
+    safe = table_name.replace("'", "''")
+    with engine.connect() as conn:
+        idx_rows = list(conn.exec_driver_sql(_INDEX_QUERY.format(table=safe)))
+        col_rows = list(conn.exec_driver_sql(_INDEX_COLUMN_QUERY.format(table=safe)))
+
+    indexes = {}
+    for (index_id, name, itype, type_desc, is_unique, is_pk, is_uq,
+         ignore_dup, filter_def) in idx_rows:
+        indexes[index_id] = {
+            'name': name, 'type': itype, 'type_desc': type_desc,
+            'is_unique': bool(is_unique), 'is_primary_key': bool(is_pk),
+            'is_unique_constraint': bool(is_uq), 'ignore_dup_key': bool(ignore_dup),
+            'filter': filter_def or None, 'keys': [], 'includes': [],
+        }
+    for index_id, col_name, key_ordinal, is_desc, is_included in col_rows:
+        idx = indexes.get(index_id)
+        if idx is None:
+            continue
+        if is_included:
+            idx['includes'].append(col_name)
+        elif key_ordinal:
+            idx['keys'].append((col_name, bool(is_desc)))
+        # key_ordinal = 0 且非 INCLUDE：分割欄位，不屬於索引定義
+    return sorted(indexes.values(), key=lambda i: (i['type'] != 1, not i['is_primary_key']))
+
+
+def fetch_check_defs(engine, table_name: str) -> List[dict]:
+    """回傳啟用中的 CHECK 約束：[{name, definition, is_not_trusted}, ...]。"""
+    safe = table_name.replace("'", "''")
+    with engine.connect() as conn:
+        return [{'name': n, 'definition': d, 'is_not_trusted': bool(nt)}
+                for n, d, nt in conn.exec_driver_sql(_CHECK_QUERY.format(table=safe))]
+
+
+def _q(name: str) -> str:
+    return "[" + name.replace("]", "]]") + "]"
+
+
+def _norm_sql(text) -> str:
+    """比對 filter／CHECK 定義用：去掉空白與大小寫差異。"""
+    return ''.join((text or '').split()).lower()
+
+
+def index_kind(idx: dict) -> str:
+    if idx['is_primary_key']:
+        return 'PRIMARY KEY'
+    if idx['is_unique_constraint']:
+        return 'UNIQUE'
+    return 'UNIQUE INDEX' if idx['is_unique'] else 'INDEX'
+
+
+def describe_index(idx: dict) -> str:
+    cols = ", ".join(c + (" DESC" if d else "") for c, d in idx['keys'])
+    text = f"{index_kind(idx)} [{idx['name']}] ({cols})"
+    if idx['includes']:
+        text += f" INCLUDE ({', '.join(idx['includes'])})"
+    if idx['filter']:
+        text += f" WHERE {idx['filter']}"
+    return text
+
+
+def index_equivalent(src: dict, tgt: dict) -> bool:
+    """
+    target 的 tgt 是否已能取代 source 的 src——以欄位判斷，不看名稱（HRM 手動建的索引
+    名稱跟來源不同，但效果一樣就不再重複建）：
+      - 鍵欄位與排序方向逐一相同，篩選條件相同
+      - src 是 PK → tgt 也得是 PK；src 是 UNIQUE → tgt 也得是 UNIQUE（非唯一索引擋不了重複）
+      - src 的 INCLUDE 欄位都已在 tgt 裡（鍵或 INCLUDE 皆可）
+    叢集與否不比：同一組欄位不需要再建第二支。
+    """
+    if [(c, d) for c, d in src['keys']] != [(c, d) for c, d in tgt['keys']]:
+        return False
+    if _norm_sql(src['filter']) != _norm_sql(tgt['filter']):
+        return False
+    if src['is_primary_key'] and not tgt['is_primary_key']:
+        return False
+    if src['is_unique'] and not tgt['is_unique']:
+        return False
+    tgt_cols = {c for c, _ in tgt['keys']} | set(tgt['includes'])
+    return set(src['includes']) <= tgt_cols
+
+
+def build_index_ddl(table_name: str, idx: dict, named: bool = True,
+                    clustered: Optional[bool] = None) -> str:
+    """
+    組出建 PK／UNIQUE 約束或索引的 DDL。
+    named=False：約束交給 SQL Server 自動命名（約束名稱在整個 schema 內不可重複，被占用時用）。
+    clustered：None 照來源；False 強制非叢集（target 已有別的叢集索引時用）。
+    """
+    is_clustered = (idx['type'] == 1) if clustered is None else clustered
+    cl_word  = "CLUSTERED" if is_clustered else "NONCLUSTERED"
+    key_list = ", ".join(f"{_q(c)} {'DESC' if d else 'ASC'}" for c, d in idx['keys'])
+    with_opt = " WITH (IGNORE_DUP_KEY = ON)" if idx['ignore_dup_key'] else ""
+    table_q  = _q(table_name)
+
+    if idx['is_primary_key'] or idx['is_unique_constraint']:
+        kind = "PRIMARY KEY" if idx['is_primary_key'] else "UNIQUE"
+        name = f"CONSTRAINT {_q(idx['name'])} " if named else ""
+        return f"ALTER TABLE {table_q} ADD {name}{kind} {cl_word} ({key_list}){with_opt}"
+
+    unique = "UNIQUE " if idx['is_unique'] else ""
+    ddl = f"CREATE {unique}{cl_word} INDEX {_q(idx['name'])} ON {table_q} ({key_list})"
+    if idx['includes']:
+        ddl += " INCLUDE (" + ", ".join(_q(c) for c in idx['includes']) + ")"
+    if idx['filter']:
+        ddl += f" WHERE {idx['filter']}"
+    return ddl + with_opt
+
+
+def build_check_ddl(table_name: str, chk: dict, named: bool = True) -> str:
+    """來源是 WITH NOCHECK 建的（is_not_trusted）就照樣 NOCHECK，否則 WITH CHECK 驗現有資料。"""
+    mode = "NOCHECK" if chk['is_not_trusted'] else "CHECK"
+    name = f"CONSTRAINT {_q(chk['name'])} " if named else ""
+    return f"ALTER TABLE {_q(table_name)} WITH {mode} ADD {name}CHECK {chk['definition']}"
+
+
+def missing_indexes(src_indexes: List[dict], tgt_indexes: List[dict]) -> List[dict]:
+    """source 有、target 沒有等價項目的 rowstore 索引（含 PK／UNIQUE）。"""
+    return [s for s in src_indexes if s['type'] in _ROWSTORE_TYPES
+            and not any(index_equivalent(s, t) for t in tgt_indexes)]
+
+
+def missing_checks(src_checks: List[dict], tgt_checks: List[dict]) -> List[dict]:
+    """以定義判斷，不看名稱。"""
+    have = {_norm_sql(t['definition']) for t in tgt_checks}
+    return [c for c in src_checks if _norm_sql(c['definition']) not in have]
+
+
+def diff_target_indexes(src_engine, tgt_engine, table_name: str) -> List[str]:
+    """沿用 target 既有表時，回報缺少的 PK／UNIQUE／索引／CHECK。target 多出來的不報。"""
+    if not fetch_column_defs(tgt_engine, table_name):
+        return []
+    issues = [f"target 缺少 {describe_index(i)}"
+              for i in missing_indexes(fetch_index_defs(src_engine, table_name),
+                                       fetch_index_defs(tgt_engine, table_name))]
+    issues += [f"target 缺少 CHECK [{c['name']}] {c['definition']}"
+               for c in missing_checks(fetch_check_defs(src_engine, table_name),
+                                       fetch_check_defs(tgt_engine, table_name))]
+    return issues
+
+
+def _name_taken(conn, name: str) -> bool:
+    """PK／UNIQUE／CHECK 的約束名稱在 schema 內不可重複（索引名稱只限同一張表）。"""
+    lit = _q(name).replace("'", "''")
+    return conn.exec_driver_sql(f"SELECT OBJECT_ID(N'{lit}')").scalar() is not None
+
+
+def _run_ddl(tgt_engine, table_name: str, label: str, ddl: str,
+             failures: Optional[List[str]]) -> bool:
+    try:
+        with tgt_engine.begin() as conn:
+            conn.exec_driver_sql(ddl)
+        logger.info(f"  ✅ [{table_name}] 已建立 {label}")
+        return True
+    except Exception as e:
+        logger.error(f"  ❌ [{table_name}] 建立 {label} 失敗，繼續處理其他項目：{e}")
+        logger.debug(f"     DDL：{ddl}")
+        if failures is not None:
+            failures.append(f"{table_name}：{label} — {e}")
+        return False
+
+
+def create_target_indexes(src_engine, tgt_engine, table_name: str,
+                          failures: Optional[List[str]] = None) -> None:
+    """
+    搬完資料後依 source 建 PK、UNIQUE 與一般索引（含 INCLUDE、篩選條件、叢集與否、排序方向），
+    先建後寫入會讓每筆 INSERT 都要維護索引，所以放在資料搬完之後。
+    target 已有等價索引就略過；單項失敗（例如去敏化後 UNIQUE 欄位撞值）記錄後繼續，不中止 clone。
+    CHECK 另由 create_target_checks 在 Function 建好之後再建（CHECK 可能呼叫 UDF）。
+    """
+    try:
+        src_indexes = fetch_index_defs(src_engine, table_name)
+        tgt_indexes = fetch_index_defs(tgt_engine, table_name)
+    except Exception as e:
+        logger.warning(f"  ⚠️ 無法讀取 [{table_name}] 的索引定義：{e}")
+        if failures is not None:
+            failures.append(f"{table_name}：無法讀取索引定義 — {e}")
+        return
+
+    for idx in src_indexes:
+        if idx['type'] not in _ROWSTORE_TYPES:
+            logger.warning(f"  ⚠️ [{table_name}] 略過不支援的索引 [{idx['name']}]（{idx['type_desc']}）")
+            if failures is not None:
+                failures.append(f"{table_name}：不支援的索引類型 {idx['type_desc']} [{idx['name']}]，未複製")
+
+    has_clustered = any(t['type'] == 1 for t in tgt_indexes)
+    for idx in missing_indexes(src_indexes, tgt_indexes):
+        clustered = None
+        if idx['type'] == 1 and has_clustered:
+            clustered = False
+            logger.warning(f"  ⚠️ [{table_name}] 已有叢集索引，[{idx['name']}] 改建為非叢集")
+        named = True
+        if idx['is_primary_key'] or idx['is_unique_constraint']:
+            with tgt_engine.connect() as conn:
+                named = not _name_taken(conn, idx['name'])
+            if not named:
+                logger.warning(f"  ⚠️ 約束名稱 [{idx['name']}] 已被占用，改由 SQL Server 自動命名")
+        ddl = build_index_ddl(table_name, idx, named=named, clustered=clustered)
+        if _run_ddl(tgt_engine, table_name, describe_index(idx), ddl, failures):
+            has_clustered = has_clustered or (idx['type'] == 1 and clustered is None)
+
+
+def create_target_checks(src_engine, tgt_engine, table_name: str,
+                         failures: Optional[List[str]] = None) -> None:
+    """依 source 建 CHECK 約束；資料不符等原因建不起來就記錄並繼續。"""
+    try:
+        todo = missing_checks(fetch_check_defs(src_engine, table_name),
+                              fetch_check_defs(tgt_engine, table_name))
+    except Exception as e:
+        logger.warning(f"  ⚠️ 無法讀取 [{table_name}] 的 CHECK 定義：{e}")
+        if failures is not None:
+            failures.append(f"{table_name}：無法讀取 CHECK 定義 — {e}")
+        return
+    for chk in todo:
+        with tgt_engine.connect() as conn:
+            named = not _name_taken(conn, chk['name'])
+        if not named:
+            logger.warning(f"  ⚠️ 約束名稱 [{chk['name']}] 已被占用，改由 SQL Server 自動命名")
+        _run_ddl(tgt_engine, table_name, f"CHECK [{chk['name']}] {chk['definition']}",
+                 build_check_ddl(table_name, chk, named=named), failures)
 
 
 _COLLATION_QUERY = """
