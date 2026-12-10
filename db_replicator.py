@@ -597,6 +597,9 @@ if __name__ == "__main__":
 
     parser.add_argument("--allow-collation-mismatch", action="store_true",
                         help="target 資料庫 collation 與 source 不同時仍繼續複製（預設中止）")
+    parser.add_argument("--create-target-db", action="store_true",
+                        help="target 資料庫不存在時不詢問，直接以 source 的 collation 建立"
+                             "（Headless／非互動模式需要）")
 
     parser.add_argument("--src-server",   help="Source Database Server IP/Hostname")
     parser.add_argument("--src-database", help="Source Database Name")

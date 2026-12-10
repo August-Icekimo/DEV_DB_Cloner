@@ -478,19 +478,42 @@ class ConnectionScreen(ModalScreen):
 
         def do_connect():
             import pymssql
-            conn = pymssql.connect(
-                server=server, database=database, user=uid,
-                password=pwd, login_timeout=10,
-            )
-            conn.close()
+            try:
+                conn = pymssql.connect(
+                    server=server, database=database, user=uid,
+                    password=pwd, login_timeout=10,
+                )
+                conn.close()
+                return "✅ 連線成功"
+            except Exception as exc:
+                if side != "tgt" or not database:
+                    raise
+                # 連不進指定資料庫時回報的是 18456，分不出帳密錯誤、資料庫不存在或沒有使用者對應，
+                # 改連 master 問清楚；master 也進不去就回報原本的錯誤。
+                try:
+                    conn = pymssql.connect(server=server, database="master", user=uid,
+                                           password=pwd, login_timeout=10)
+                except Exception:
+                    raise exc
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT DB_ID(%s), HAS_DBACCESS(%s)", (database, database))
+                    db_id, access = cur.fetchone()
+                finally:
+                    conn.close()
+                if db_id is None:
+                    return f"⚠️ 資料庫 {database} 不存在（開始複製時會詢問是否建立）"
+                if not access:
+                    return f"❌ 帳號 {uid} 在 {database} 沒有使用者對應，請 DBA 授權"
+                raise exc
 
         try:
             loop = asyncio.get_event_loop()
             with ThreadPoolExecutor(max_workers=1) as pool:
-                await asyncio.wait_for(loop.run_in_executor(pool, do_connect), timeout=10.0)
-            status_label.update("✅ 連線成功")
+                msg = await asyncio.wait_for(loop.run_in_executor(pool, do_connect), timeout=25.0)
+            status_label.update(msg)
         except asyncio.TimeoutError:
-            status_label.update("❌ 連線逾時 (10s)")
+            status_label.update("❌ 連線逾時")
         except Exception as exc:
             status_label.update(f"❌ {str(exc)[:80]}")
         finally:
